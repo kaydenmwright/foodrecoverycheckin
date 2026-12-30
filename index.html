@@ -6,6 +6,8 @@
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <title>FRN at LSU</title>
+<link rel="preconnect" href="https://frn-volunteers.frnlsu.workers.dev" crossorigin>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap">
 <style>
   :root { --teal: #03464F; --green: #1E7F3D; --line: #D9D9D9; --soft: #F3F8F6; --muted: #53666A; --red: #B3261E; }
@@ -90,16 +92,19 @@
   <nav class="tabs" id="tabs" hidden>
     <a href="#" id="tab-home">Home</a><a href="#shifts" id="tab-shifts">Shifts</a><a href="#hours" id="tab-hours">My hours</a>
   </nav>
+  <p class="note" id="wait" role="status" hidden>This is taking longer than usual. Keep this page open. It will keep trying by itself.</p>
+  <p class="muted small" id="fresh" hidden>Checking for updates…</p>
   <p class="error" id="error" role="alert"></p>
   <div id="view" aria-live="polite"></div>
 </main>
 <footer class="credit">Developed by Kayden Wright</footer>
 
 <script>
-  var APP = 'https://script.google.com/macros/s/AKfycbxOkXj_XGNKgN_JgiatnF1ARqJeDAimLnV_PnMaReYKSKbGshkE2If43UtwnsifNaE2/exec';
+  var APP = 'https://frn-volunteers.frnlsu.workers.dev/api';
   var CODE = new URLSearchParams(location.search).get('c') || '';   // from the QR sign in the kitchen
   var email = '', data = null, hours = null, hoursError = '', check = {}, notMe = '';
   var route = '', week = 0, skew = 0, timer = null, loadedAt = 0, turn = 0;
+  var screen = 0, plain = -1, working = 0;   // plain = the screen as render() drew it, so it is safe to draw again
   function $(id) { return document.getElementById(id); }
 
   // Phones can block storage. Then people type their email each time.
@@ -113,12 +118,36 @@
     return d;
   }
 
-  // Sent without Google cookies, so it doesn't matter which accounts the phone is signed in to.
+  // Sent without cookies. The server is on Cloudflare and copies everything into the Google Sheet.
+  // When a crowd arrives at once, some requests can be turned away. Those wait a moment and try again by themselves.
+  var waiting = 0, SAVES = /^(signUpJoin|signUpCancel|memberCheckIn|memberCheckOut|memberRegister|memberSameAs)$/;
   function ask(fn, args) {
-    return fetch(APP, { method: 'POST', credentials: 'omit', body: JSON.stringify({ fn: fn, args: args }) })
-      .then(function (r) { return r.json(); })
-      .catch(function () { throw new Error('Could not reach the FRN system. Check your internet and try again.' + (CODE ? ' If it keeps happening, ask the shift lead.' : '')); })
-      .then(function (r) { if (r.error) throw new Error(r.error); return r.ok; });
+    var start = Date.now(), tries = 0, inLine = false, id = SAVES.test(fn) ? newId() : '';
+    function line(on) {
+      if (on === inLine) return;
+      inLine = on; waiting += on ? 1 : -1;
+      $('wait').hidden = !waiting;
+    }
+    function go() {
+      return fetch(APP, { method: 'POST', credentials: 'omit', body: JSON.stringify({ fn: fn, args: args, id: id, again: tries > 0 }) })
+        .then(function (r) { return r.json(); })
+        .catch(function () { return { lost: true }; })
+        .then(function (r) {
+          var most = r.busy || (r.lost && navigator.onLine !== false) ? 120000 : 0;
+          if (Date.now() - start >= most) return r;
+          line(true);
+          var pause = Math.min(8000, 1000 * Math.pow(1.6, tries++)) * (0.5 + Math.random());
+          return new Promise(function (ok) { setTimeout(ok, pause); }).then(go);
+        });
+    }
+    return go().then(function (r) { line(false); if (r.lost) throw new Error('Could not reach the FRN system. Check your internet and try again.' + (CODE ? ' If it keeps happening, ask the shift lead.' : ''));
+      if (r.error) throw new Error(r.error); return r.ok; });
+  }
+
+  function newId() {
+    var a = new Uint32Array(4);
+    crypto.getRandomValues(a);
+    return [].map.call(a, function (n) { return ('0000000' + n.toString(16)).slice(-8); }).join('');
   }
 
   function el(tag, text, cls) {
@@ -129,6 +158,7 @@
   }
   function put() {
     var v = $('view');
+    screen++;
     v.textContent = '';
     [].forEach.call(arguments, function add(n) { if (Array.isArray(n)) n.forEach(add); else if (n) v.append(n); });
     window.scrollTo(0, 0);
@@ -142,10 +172,10 @@
   }
   function busy(b, work) {
     var text = b.textContent, plain = !b.children.length;
-    b.disabled = true; say('');
+    b.disabled = true; say(''); working++;
     if (plain) b.textContent = 'One moment…';
     return Promise.resolve().then(work).catch(say)
-      .then(function () { b.disabled = false; if (plain) b.textContent = text; });
+      .then(function () { working--; b.disabled = false; if (plain) b.textContent = text; });
   }
   function form(id, main, work) {
     var f = el('form'), b = el('button', main, 'main wide');
@@ -177,19 +207,24 @@
     if (r.key) store.set((r.full ? 'frnStats:' : 'frnKey:') + r.email, r.key);
     email = r.email;
     store.set('frnEmail', email);
+    remember();
     clearTimeout(timer);
     // Refresh by itself when this person's sign-ups open, spread out a little so not everyone asks at once.
     var wait = r.next ? r.next - (Date.now() + skew) : 0;
-    if (wait > 0 && wait < 6 * 3600000) timer = setTimeout(refresh, wait + 500 + Math.random() * 2500);
+    if (wait > 0 && wait < 6 * 3600000) timer = setTimeout(refresh, wait + 300 + Math.random() * 4000);
   }
   function refresh() {
     // Only redraw a list. Someone reading a shift or filling something in keeps their place.
     reload().then(function () { if (route === 'shifts' || /^shifts\/(?!mine)/.test(route)) render(); }).catch(function () {});
   }
-  function reload() { return ask('signUpLookup', [email, keyFor(email)]).then(take); }
-  function load(address, key) {
+  function reload() {
+    var e = email;
+    return ask('signUpLookup', [e, keyFor(e)]).then(function (r) { if (email === e) take(r); });
+  }
+  function load(address, key, quiet) {
     var e = String(address).trim().toLowerCase(), used = key || keyFor(e);
     return ask('memberHome', [e, used]).then(function (r) {
+      if (quiet && email !== e) return;   // they switched to someone else meanwhile
       if (used && !r.view.key) {   // an old or broken key
         ['frnStats:', 'frnKey:'].forEach(function (k) { if (store.get(k + e) === used) store.set(k + e, ''); });
         if (keyFor(e)) return load(e);
@@ -201,7 +236,33 @@
       take(r.view);
     });
   }
+  /* Keep what this person last saw, so the page opens right away and then catches up. */
+  function remember() {
+    if (loadedAt && data.known && !data.stop) store.set('frnLast:' + email, JSON.stringify({ at: loadedAt, view: data, hours: hours }));
+  }
+  function recall() {
+    try {
+      var r = JSON.parse(store.get('frnLast:' + email));
+      if (!(Date.now() - r.at < 3 * 86400000) || !keyFor(email) || r.view.key !== keyFor(email)) return false;
+      r.view.weeks.forEach(function (w) { w.shifts = w.shifts.filter(function (s) { return s.from > Date.now(); }); });
+      r.view.weeks = r.view.weeks.filter(function (w) { return w.shifts.length; });
+      data = r.view; hours = r.hours; hoursError = '';
+      return true;
+    } catch (e) { return false; }
+  }
+  /** Gets the latest without pulling the page out from under someone. */
+  function catchUp() {
+    var e = email;
+    $('fresh').hidden = false;
+    load(e, '', true).then(function () {
+      if (email !== e || working || screen !== plain) return;
+      var y = window.scrollY;
+      render();
+      window.scrollTo(0, y);
+    }, function (x) { if (email === e && screen === plain) say(x); }).then(function () { $('fresh').hidden = true; });
+  }
   function forget() {
+    store.set('frnLast:' + email, '');
     store.set('frnStats:' + email, ''); store.set('frnKey:' + email, ''); store.set('frnEmail', '');
     email = ''; data = null; hours = null; clearTimeout(timer);
     go('');
@@ -229,6 +290,10 @@
     if (location.hash.slice(1) === to) render(); else location.hash = to;
   }
   function render() {
+    draw();
+    plain = screen;
+  }
+  function draw() {
     var mine = ++turn, section = route.split('/')[0], checking = CODE && !section;
     say('');
     $('tabs').hidden = !email;
@@ -238,6 +303,7 @@
     });
     if (checking) return drawCheck();
     if (!email) return drawEmail();
+    if (!data && recall()) catchUp();
     if (!data) {
       put(el('p', 'Loading…', 'muted'));
       return load(email).then(function () { if (mine === turn) render(); }, function (e) { if (mine === turn) { drawEmail(); say(e); } });
@@ -357,16 +423,18 @@
     function still(work) { return function (x) { if (mine === turn && c === check) work(x); }; }
     if (c.done) return put(c.done);
     if (!c.start) {
-      put(el('p', 'Checking today’s code…', 'muted'));
-      var e = email;
-      // Both at once, so people who have been here before wait half as long.
-      var who = e ? ask('memberLookup', [CODE, e]).catch(function (x) { return { error: x }; }) : Promise.resolve(null);
-      return ask('memberStart', [CODE]).then(function (s) { return s.codeOk ? who.then(function (w) { return [s, w]; }) : [s, null]; }).then(still(function (r) {
-        c.start = r[0];
-        if (r[1] && !r[1].error) found(r[1]);
-        render();
-        if (r[1] && r[1].error) say(r[1].error);
-      }), still(function (x) { put(button('Try again', 'main wide', render)); say(x); }));
+      c.start = { codeOk: true };
+      // The first question can be answered while the code is being checked.
+      var bad = function () { c.start.codeOk = false; if (c === check && !c.who && !route) render(); };
+      if (!email) {
+        ask('memberStart', [CODE]).then(function (s) { if (!s.codeOk) bad(); }, function () {});
+        return drawCheckEmail();
+      }
+      put(el('p', 'One moment…', 'muted'));
+      return ask('memberLookup', [CODE, email]).then(still(function (w) { found(w); render(); }), still(function (x) {
+        if (/QR code/.test(x.message)) return bad();
+        render(); say(x);
+      }));
     }
     if (!c.start.codeOk) {
       var bad = el('section');
@@ -410,7 +478,7 @@
     f.append(el('h1', w.name ? 'Hi, ' + firstName(w.name) : 'Welcome'), el('p', w.email, 'muted'));
     if (w.signedUp) f.append(el('p', 'You’re signed up for ' + w.signedUp.text + '.', 'note'));
     if (!w.name) name = field(f, 'name', 'First and last name', { required: true, autocomplete: 'name', maxLength: 80 });
-    var pick = field(f, 'activity', 'What are you helping with?', { options: check.start.activities });
+    var pick = field(f, 'activity', 'What are you helping with?', { options: w.activities.slice() });
     if (w.signedUp) pick.value = w.signedUp.activity;
     put(f.done(), someoneElse());
   }
